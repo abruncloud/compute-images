@@ -1,0 +1,68 @@
+name: Build Fleet AMD64 systemd Zsh draft
+on:
+  push:
+    branches: [codex/fleet-amd64-native-zsh-20261128]
+
+permissions:
+  contents: write
+concurrency:
+  group: fleet-amd64-native-zsh-20261128
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'abruncloud/compute-images'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_REPO: abruncloud/compute-images
+      BASE_TAG: fleet-debian13-amd64-2026-11-20-systemd
+      TARGET_TAG: fleet-debian13-amd64-2026-11-28-native-zsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Fetch exact release inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases/461508634" |
+            jq -e '.draft and .tag_name == "fleet-debian13-amd64-2026-11-28-native" and any(.assets[]; .name == "abrun-guest-native" and .state == "uploaded" and .size == 1164128 and .digest == "sha256:cefbb187e87600ff5d72ee2325aee3d3e2f7195094b0ece3b46a264b76af5586")'
+          gh release download fleet-debian13-amd64-2026-11-28-native \
+            --pattern abrun-guest-native --dir "$RUNNER_TEMP/guest-input"
+          gh release download "$BASE_TAG" --dir "$RUNNER_TEMP/base" \
+            --pattern developer.manifest --pattern developer.manifest.sig \
+            --pattern root.ext4.gz --pattern Image --pattern kernel-builtin-metadata.tar.gz
+
+      - name: Build and verify the disposable root image
+        shell: bash
+        run: |
+          sudo unshare --mount --propagation private -- bash fleet/build-amd64-native-zsh.sh "$RUNNER_TEMP/base" \
+            "$RUNNER_TEMP/guest-input/abrun-guest-native" "$RUNNER_TEMP/release" "$GITHUB_SHA"
+
+      - name: Upload and verify the unsigned draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          files=(root.ext4.gz Image kernel-builtin-metadata.tar.gz packages.tsv build-inputs.tsv filesystem-evidence.txt SHA256SUMS RELEASE-SHA256SUMS)
+          sha256sum --check --strict RELEASE-SHA256SUMS
+          gh release create "$TARGET_TAG" "${files[@]}" --draft --target "$GITHUB_SHA" \
+            --title "Fleet AMD64 Debian 13 systemd Zsh candidate" \
+            --notes "Hosted build from the pinned signed systemd base. Awaiting offline production signature and native qualification."
+          draft_id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft and .tag_name == "'"$TARGET_TAG"'") | .id')
+          [[ $draft_id =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/releases/$draft_id" > "$RUNNER_TEMP/draft.json"
+          jq -e --arg tag "$TARGET_TAG" '.draft and .tag_name == $tag' "$RUNNER_TEMP/draft.json"
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            size=$(stat -c %s "$file")
+            jq -e --arg file "$file" --arg digest "$digest" --argjson size "$size" \
+              'any(.assets[]; .name == $file and .state == "uploaded" and .digest == $digest and .size == $size)' "$RUNNER_TEMP/draft.json"
+          done
