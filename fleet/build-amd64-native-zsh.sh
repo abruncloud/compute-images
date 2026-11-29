@@ -2,8 +2,8 @@
 set -euo pipefail
 export LC_ALL=C
 
-if [[ $# != 4 || $(id -u) != 0 ]]; then
-    echo "usage: sudo bash $0 BASE_DIR ABRUN_GUEST NEW_OUTPUT_DIR RECIPE_COMMIT" >&2
+if [[ $# != 6 || $(id -u) != 0 ]]; then
+    echo "usage: sudo bash $0 BASE_DIR ABRUN_GUEST NEW_OUTPUT_DIR RECIPE_COMMIT GUEST_SOURCE_COMMIT GUEST_SHA256" >&2
     exit 2
 fi
 
@@ -12,7 +12,8 @@ agent=$(realpath -e -- "$2")
 output=$(realpath -m -- "$3")
 recipe_commit=$4
 public_key=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/2026-11-20-systemd-public.pem
-agent_sha=cefbb187e87600ff5d72ee2325aee3d3e2f7195094b0ece3b46a264b76af5586
+guest_source_commit=$5
+agent_sha=$6
 kernel_sha=58fc113e5c4d70cc7297a0c216de15d4442519722759d905e770bdd03aeb5c6b
 metadata_sha=51d5385569ae2e74d12da736dcb4dbc1ae14764eb9fb975fba8c4f604ed5bf4c
 base_manifest_sha=ee08ee1fd6fd6a244ecddf26184dab11caf0a0ecbca280b32226fe9129c1b4af
@@ -22,7 +23,8 @@ base_signer_sha=169203ea182058d5ac7af0e4defac2def39c0f2042e59e3959546d466e1559ce
 base_tag=fleet-debian13-amd64-2026-11-20-systemd
 base_url="https://github.com/abruncloud/compute-images/releases/download/$base_tag"
 test "$(uname -m)" = x86_64
-[[ $recipe_commit =~ ^[0-9a-f]{40}$ && ! -e $output ]]
+[[ $recipe_commit =~ ^[0-9a-f]{40}$ && $guest_source_commit =~ ^[0-9a-f]{40}$ &&
+    $agent_sha =~ ^[0-9a-f]{64}$ && ! -e $output ]]
 
 verify() {
     printf '%s  %s\n' "$1" "$2" | sha256sum --check --strict
@@ -39,7 +41,6 @@ test "$(stat -c %s "$base/Image")" = 9388544
 verify "$base_gzip_sha" "$base/root.ext4.gz"
 verify "$kernel_sha" "$base/Image"
 verify "$metadata_sha" "$base/kernel-builtin-metadata.tar.gz"
-test "$(stat -c %s "$agent")" = 1164128
 verify "$agent_sha" "$agent"
 elf=$(readelf -h "$agent")
 headers=$(readelf -lW "$agent")
@@ -143,6 +144,8 @@ ln -sfn /dev/null "$root/etc/tmpfiles.d/systemd-resolve.conf"
 install -Dm0755 "$agent" "$root/usr/local/bin/abrun-guest"
 printf 'static\n' > "$root/etc/abrun/static-network"
 chmod 0644 "$root/etc/abrun/static-network"
+printf 'v1\n' > "$work/pico-template"
+install -o root -g root -m 0444 "$work/pico-template" "$root/etc/abrun/pico-template"
 install -d -m 0755 "$units/abrun-guest.service.d"
 cat > "$units/abrun-guest.service.d/static-network.conf" <<'UNIT'
 [Unit]
@@ -155,11 +158,14 @@ UNIT
 chmod 0644 "$units/abrun-guest.service.d/static-network.conf"
 
 test "$(readlink "$root/usr/sbin/init")" = ../lib/systemd/systemd
-test -x "$root/usr/bin/ip"
+for executable in /usr/bin/mount /usr/bin/ssh-keygen /usr/sbin/ip /sbin/init; do
+    chroot "$root" /usr/bin/test -x "$executable"
+done
 verify "$agent_sha" "$root/usr/local/bin/abrun-guest"
 test "$(stat -c '%u:%g:%a' "$root/usr/local/bin/abrun-guest")" = 0:0:755
 test "$(cat "$root/etc/abrun/static-network")" = static
 test "$(stat -c '%u:%g:%a' "$root/etc/abrun/static-network")" = 0:0:644
+test "$(stat -c '%u:%g:%a' "$root/etc/abrun/pico-template")" = 0:0:444
 test -f "$root/etc/resolv.conf" && test ! -s "$root/etc/resolv.conf"
 test "$(stat -c '%u:%g:%a' "$units/abrun-guest.service.d/static-network.conf")" = 0:0:644
 test "$(readlink "$root/etc/tmpfiles.d/systemd-resolve.conf")" = /dev/null
@@ -196,6 +202,7 @@ debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
 debugfs -R 'stat /home/abrun/.zshrc' "$disk" 2>/dev/null | grep -E 'Size: 0$'
 machine_id=$(debugfs -R 'stat /etc/machine-id' "$disk" 2>/dev/null)
 dbus_machine_id=$(debugfs -R 'stat /var/lib/dbus/machine-id' "$disk" 2>/dev/null)
+debugfs -R 'cat /etc/abrun/pico-template' "$disk" 2>/dev/null | cmp - "$work/pico-template"
 if ! grep -Eq 'Type: regular[[:space:]]' <<< "$machine_id" ||
     ! grep -Eq 'Size:[[:space:]]+0$' <<< "$machine_id" ||
     ! grep -Fxq 'Fast link dest: "/etc/machine-id"' <<< "$dbus_machine_id"; then
@@ -208,9 +215,9 @@ gzip -1n -c -- "$disk" > "$stage/root.ext4.gz"
 gzip -t -- "$stage/root.ext4.gz"
 {
     printf 'source_commit\t%s\n' "$recipe_commit"
-    printf 'guest_source_commit\tabff2ed6916aa187079746b1925d5c853f4d44f6\n'
+    printf 'guest_source_commit\t%s\n' "$guest_source_commit"
     printf 'architecture\tx86_64\nguest_agent_sha256\t%s\n' "$agent_sha"
-    printf 'guest_network\tstatic\nguest_init\tsystemd\n'
+    printf 'guest_network\tstatic\nguest_init\tsystemd\nguest_pico_template\tv1\n'
     printf 'kernel_release\t%s\n' "$base_tag"
     printf 'base_manifest_sha256\t%s\nbase_disk_sha256\t%s\n' "$base_manifest_sha" "$base_disk_sha"
     printf 'base_disk_gzip_sha256\t%s\nbase_signer_spki_sha256\t%s\n' "$base_gzip_sha" "$base_signer_sha"
@@ -223,7 +230,7 @@ gzip -t -- "$stage/root.ext4.gz"
     printf 'Preserved SSH/PAM and startup checksums:\n'
     cat "$work/preserved"
     printf 'Empty provisioning directory verified\n'
-    printf 'Empty machine ID and D-Bus symlink verified in ext4\n'
+    printf 'Empty machine ID, D-Bus symlink and Pico template opt-in verified in ext4\n'
 } > "$stage/filesystem-evidence.txt"
 (
     cd "$stage"
