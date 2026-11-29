@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+if [[ $# != 4 || $(id -u) != 0 ]]; then
+    echo "usage: sudo bash $0 BASE_DIR ABRUN_GUEST NEW_OUTPUT_DIR RECIPE_COMMIT" >&2
+    exit 2
+fi
+
+base=$(realpath -e -- "$1")
+agent=$(realpath -e -- "$2")
+output=$(realpath -m -- "$3")
+recipe_commit=$4
+public_key=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/2026-11-20-systemd-public.pem
+agent_sha=cefbb187e87600ff5d72ee2325aee3d3e2f7195094b0ece3b46a264b76af5586
+kernel_sha=58fc113e5c4d70cc7297a0c216de15d4442519722759d905e770bdd03aeb5c6b
+metadata_sha=51d5385569ae2e74d12da736dcb4dbc1ae14764eb9fb975fba8c4f604ed5bf4c
+base_manifest_sha=ee08ee1fd6fd6a244ecddf26184dab11caf0a0ecbca280b32226fe9129c1b4af
+base_disk_sha=824ab344c34c6796bcd4fbdde80193de1f19d654dd4223df8cb96a07ceaf0435
+base_gzip_sha=7236399093b1c9b0b959118a788aa2bdacfd5b8546fa6501df283ba0f4c13ee2
+base_signer_sha=169203ea182058d5ac7af0e4defac2def39c0f2042e59e3959546d466e1559ce
+base_tag=fleet-debian13-amd64-2026-11-20-systemd
+base_url="https://github.com/abruncloud/compute-images/releases/download/$base_tag"
+test "$(uname -m)" = x86_64
+[[ $recipe_commit =~ ^[0-9a-f]{40}$ && ! -e $output ]]
+
+verify() {
+    printf '%s  %s\n' "$1" "$2" | sha256sum --check --strict
+}
+
+verify "$base_manifest_sha" "$base/developer.manifest"
+test "$(openssl pkey -pubin -in "$public_key" -outform DER | sha256sum | cut -d ' ' -f 1)" = "$base_signer_sha"
+openssl pkeyutl -verify -rawin -pubin -inkey "$public_key" \
+    -in "$base/developer.manifest" -sigfile "$base/developer.manifest.sig"
+printf 'abrun-image-v1\nx86_64\n1\n%s\t4294967296\t%s/root.ext4.gz\n%s\t9388544\t%s/Image\n' \
+    "$base_disk_sha" "$base_url" "$kernel_sha" "$base_url" | cmp - "$base/developer.manifest"
+test "$(stat -c %s "$base/root.ext4.gz")" = 459416184
+test "$(stat -c %s "$base/Image")" = 9388544
+verify "$base_gzip_sha" "$base/root.ext4.gz"
+verify "$kernel_sha" "$base/Image"
+verify "$metadata_sha" "$base/kernel-builtin-metadata.tar.gz"
+test "$(stat -c %s "$agent")" = 1164128
+verify "$agent_sha" "$agent"
+elf=$(readelf -h "$agent")
+headers=$(readelf -lW "$agent")
+dynamic=$(readelf -dW "$agent")
+grep -Eq 'Class:[[:space:]]+ELF64$' <<<"$elf"
+grep -Eq 'Data:.*little endian$' <<<"$elf"
+test "$(awk -F ':[[:space:]]*' '/Machine:/ { print $2 }' <<<"$elf")" = 'Advanced Micro Devices X86-64'
+[[ $headers == *' LOAD '* && $headers != *INTERP* && $dynamic != *'(NEEDED)'* ]]
+
+work=$(mktemp -d --tmpdir="$(dirname -- "$output")" fleet-zsh.XXXXXXXX)
+root=$work/root
+disk=$work/root.ext4
+stage=$work/release
+mkdir -- "$root" "$stage"
+cleanup() {
+    if mountpoint -q "$root"; then umount "$root" || return; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+gzip -dc "$base/root.ext4.gz" | dd of="$disk" bs=1M iflag=fullblock conv=sparse status=none
+test "$(stat -c %s "$disk")" = 4294967296
+verify "$base_disk_sha" "$disk"
+e2fsck -fn "$disk"
+truncate -s 5368709120 "$disk"
+resize2fs "$disk"
+mount -o loop "$disk" "$root"
+
+units=$root/etc/systemd/system
+preserved=(
+    etc/ssh/sshd_config etc/nsswitch.conf usr/lib/systemd/system/ssh.service
+    etc/systemd/system/abrun-guest.service etc/systemd/system/abrun-ssh.path
+)
+(
+    cd "$root"
+    find etc/pam.d -type f -print0 | sort -z | xargs -0 sha256sum
+    sha256sum "${preserved[@]}"
+) > "$work/preserved"
+
+# Install with Debian archive authentication and suppress package service startup inside the build.
+sources=/etc/apt/sources.list.d/abrun-zsh-build.list
+test ! -e "$root$sources"
+test ! -e "$root/usr/sbin/policy-rc.d"
+printf '#!/bin/sh\nexit 101\n' > "$root/usr/sbin/policy-rc.d"
+chmod 0755 "$root/usr/sbin/policy-rc.d"
+rm -f -- "$root/etc/resolv.conf"
+install -m 0644 /etc/resolv.conf "$root/etc/resolv.conf"
+cat > "$root$sources" <<'APT'
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-updates main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main
+APT
+apt=(chroot "$root" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get
+    -o Dir::Etc::sourcelist="$sources" -o Dir::Etc::sourceparts=-
+    -o Acquire::AllowInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false
+    -o Acquire::Languages=none -o Acquire::Retries=2 -o DPkg::Use-Pty=0)
+"${apt[@]}" -o APT::Update::Error-Mode=any update
+"${apt[@]}" --yes --no-install-recommends install zsh
+"${apt[@]}" clean
+find "$root/var/lib/apt/lists" -type f -delete
+rm -- "$root$sources" "$root/usr/sbin/policy-rc.d"
+: > "$root/etc/resolv.conf"
+
+chroot "$root" usermod --shell /usr/bin/zsh abrun
+IFS=: read -r guest_user _ guest_uid guest_gid _ guest_home guest_shell < <(chroot "$root" getent passwd abrun)
+test "$guest_user" = abrun
+test "$guest_home" = /home/abrun
+test "$guest_shell" = /usr/bin/zsh
+test -x "$root/usr/bin/zsh"
+test -d "$root$guest_home"
+install -o "$guest_uid" -g "$guest_gid" -m 0600 /dev/null "$root$guest_home/.zshrc"
+test "$(stat -c '%u:%g:%a:%s' "$root$guest_home/.zshrc")" = "$guest_uid:$guest_gid:600:0"
+zsh_version=$(chroot "$root" dpkg-query -W -f='${Version}' zsh)
+timeout 15s chroot "$root" runuser -u abrun -- /usr/bin/env -u ZDOTDIR TERM=dumb /usr/bin/zsh -lic \
+    'print -r -- abrun-zsh-login-ok' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors"
+printf 'abrun-zsh-login-ok\n' | cmp - "$work/zsh-output"
+test ! -s "$work/zsh-errors"
+
+remove_units=(
+    dbus-org.freedesktop.network1.service
+    dbus-org.freedesktop.resolve1.service
+    multi-user.target.wants/systemd-networkd.service
+    network-online.target.wants/systemd-networkd-wait-online.service
+    sockets.target.wants/systemd-networkd.socket
+    sysinit.target.wants/systemd-network-generator.service
+    sysinit.target.wants/systemd-resolved.service
+    systemd-networkd.service.d/abrun-gate.conf
+    abrun-dhcp-gate.service
+)
+masks=(
+    systemd-networkd.service systemd-networkd.socket
+    systemd-networkd-wait-online.service systemd-network-generator.service
+    systemd-resolved.service dbus-org.freedesktop.network1.service
+    dbus-org.freedesktop.resolve1.service
+)
+for path in "${remove_units[@]}"; do rm -f -- "$units/$path"; done
+rm -f -- "$root/usr/local/libexec/abrun-dhcp-gate" \
+    "$root/etc/systemd/network/10-abrun.network" "$root/etc/systemd/resolved.conf.d/10-abrun.conf"
+for unit in "${masks[@]}"; do ln -sfn /dev/null "$units/$unit"; done
+ln -sfn /dev/null "$root/etc/tmpfiles.d/systemd-resolve.conf"
+install -Dm0755 "$agent" "$root/usr/local/bin/abrun-guest"
+printf 'static\n' > "$root/etc/abrun/static-network"
+chmod 0644 "$root/etc/abrun/static-network"
+install -d -m 0755 "$units/abrun-guest.service.d"
+cat > "$units/abrun-guest.service.d/static-network.conf" <<'UNIT'
+[Unit]
+After=local-fs.target
+
+[Service]
+ExecStartPre=/usr/sbin/ip link set dev lo up
+ExecStartPre=/bin/sh -c 'echo 0 2147483647 > /proc/sys/net/ipv4/ping_group_range'
+UNIT
+chmod 0644 "$units/abrun-guest.service.d/static-network.conf"
+
+test "$(readlink "$root/usr/sbin/init")" = ../lib/systemd/systemd
+test -x "$root/usr/bin/ip"
+verify "$agent_sha" "$root/usr/local/bin/abrun-guest"
+test "$(stat -c '%u:%g:%a' "$root/usr/local/bin/abrun-guest")" = 0:0:755
+test "$(cat "$root/etc/abrun/static-network")" = static
+test "$(stat -c '%u:%g:%a' "$root/etc/abrun/static-network")" = 0:0:644
+test -f "$root/etc/resolv.conf" && test ! -s "$root/etc/resolv.conf"
+test "$(stat -c '%u:%g:%a' "$units/abrun-guest.service.d/static-network.conf")" = 0:0:644
+test "$(readlink "$root/etc/tmpfiles.d/systemd-resolve.conf")" = /dev/null
+for unit in "${masks[@]}"; do test "$(readlink "$units/$unit")" = /dev/null; done
+for path in "${remove_units[@]:2}"; do test ! -e "$units/$path" && test ! -L "$units/$path"; done
+for unit in abrun-guest.service abrun-ssh.path; do
+    test "$(readlink "$units/multi-user.target.wants/$unit")" = "/etc/systemd/system/$unit"
+done
+(
+    cd "$root"
+    sha256sum --check --strict "$work/preserved"
+)
+test ! -e "$root/var/lib/abrun/static-network.json"
+test -d "$root/var/lib/abrun/provision"
+test -z "$(find "$root/var/lib/abrun/provision" -mindepth 1 -print -quit)"
+
+chroot "$root" dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' |
+    awk -F '\t' '$3 == "install ok installed" { print $1 "\t" $2 }' | sort > "$stage/packages.tsv"
+printf 'zsh\t%s\n' "$zsh_version" | grep -Fxf - "$stage/packages.tsv"
+keyring_sha=$(sha256sum "$root/usr/share/keyrings/debian-archive-keyring.gpg" | cut -d ' ' -f 1)
+keyring_version=$(chroot "$root" dpkg-query -W -f='${Version}' debian-archive-keyring)
+
+# With an empty /etc/machine-id, systemd can reuse a standalone D-Bus machine ID.
+rm -f -- "$root/etc/machine-id" "$root/var/lib/dbus/machine-id"
+install -m 0444 /dev/null "$root/etc/machine-id"
+ln -s /etc/machine-id "$root/var/lib/dbus/machine-id"
+
+umount "$root"
+e2fsck -fn "$disk"
+test "$(stat -c %s "$disk")" = 5368709120
+test "$(dumpe2fs -h "$disk" 2>/dev/null | awk '/^Block count:/ { print $3 }')" = 1310720
+debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
+    awk -F : -v user="$guest_user" -v shell="$guest_shell" '$1 == user && $7 == shell { found=1 } END { exit !found }'
+debugfs -R 'stat /home/abrun/.zshrc' "$disk" 2>/dev/null | grep -E 'Size: 0$'
+machine_id=$(debugfs -R 'stat /etc/machine-id' "$disk" 2>/dev/null)
+dbus_machine_id=$(debugfs -R 'stat /var/lib/dbus/machine-id' "$disk" 2>/dev/null)
+if ! grep -Eq 'Type: regular[[:space:]]' <<< "$machine_id" ||
+    ! grep -Eq 'Size:[[:space:]]+0$' <<< "$machine_id" ||
+    ! grep -Fxq 'Fast link dest: "/etc/machine-id"' <<< "$dbus_machine_id"; then
+    echo 'Expected an empty /etc/machine-id and a D-Bus symlink to it in the root image.' >&2
+    exit 1
+fi
+
+cp -- "$base/Image" "$base/kernel-builtin-metadata.tar.gz" "$stage/"
+gzip -1n -c -- "$disk" > "$stage/root.ext4.gz"
+gzip -t -- "$stage/root.ext4.gz"
+{
+    printf 'source_commit\t%s\n' "$recipe_commit"
+    printf 'guest_source_commit\tabff2ed6916aa187079746b1925d5c853f4d44f6\n'
+    printf 'architecture\tx86_64\nguest_agent_sha256\t%s\n' "$agent_sha"
+    printf 'guest_network\tstatic\nguest_init\tsystemd\n'
+    printf 'kernel_release\t%s\n' "$base_tag"
+    printf 'base_manifest_sha256\t%s\nbase_disk_sha256\t%s\n' "$base_manifest_sha" "$base_disk_sha"
+    printf 'base_disk_gzip_sha256\t%s\nbase_signer_spki_sha256\t%s\n' "$base_gzip_sha" "$base_signer_sha"
+    printf 'debian_archive_keyring\t%s\ndebian_archive_keyring_sha256\t%s\n' "$keyring_version" "$keyring_sha"
+    printf 'e2fsprogs\t%s\nzsh\t%s\n' "$(dpkg-query -W -f='${Version}' e2fsprogs)" "$zsh_version"
+} > "$stage/build-inputs.tsv"
+{
+    printf 'systemd init and static protocol-2 guest verified\n'
+    printf 'Debian zsh %s, shell %s, empty abrun-owned .zshrc, clean interactive login probe\n' "$zsh_version" "$guest_shell"
+    printf 'Preserved SSH/PAM and startup checksums:\n'
+    cat "$work/preserved"
+    printf 'Empty provisioning directory verified\n'
+    printf 'Empty machine ID and D-Bus symlink verified in ext4\n'
+} > "$stage/filesystem-evidence.txt"
+(
+    cd "$stage"
+    printf '%s  root.ext4\n' "$(sha256sum "$disk" | cut -d ' ' -f 1)"
+    sha256sum Image packages.tsv kernel-builtin-metadata.tar.gz
+    printf '%s  abrun-guest\n' "$agent_sha"
+) > "$stage/SHA256SUMS"
+(
+    cd "$stage"
+    sha256sum root.ext4.gz Image kernel-builtin-metadata.tar.gz packages.tsv \
+        build-inputs.tsv filesystem-evidence.txt SHA256SUMS > RELEASE-SHA256SUMS
+)
+chmod 0755 "$stage"
+mv -T -- "$stage" "$output"
