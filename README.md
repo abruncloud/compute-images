@@ -21,3 +21,19 @@ GitHub Actions builds both profiles for each architecture every week from Debian
 Node.js and Bun versions and archive checksums are pinned in `build.sh`. Runtime version bumps ship in a new image release. Existing guests can update these runtimes separately from their Debian APT packages.
 
 Abrun Full installs Docker Engine, Compose, and Buildx from Docker’s stable Debian repository at image build time. A build can use a different repository URL with `ABRUN_IMAGE_DOCKER_MIRROR`. APT verifies the repository with Docker’s signing key, which can be supplied as a local file through `ABRUN_IMAGE_DOCKER_KEY_FILE`. Both profiles require public-key SSH for non-root accounts.
+
+## Signed Fleet Pico releases
+
+GitHub Actions owns both the production image build and release publication.
+Build the AMD64 Pico from Abrun `main` using the pinned guest source, image
+recipe, and signed base. Record the source revisions and the Actions run ID.
+Keep the compressed disk and kernel with that run's artifacts through
+publication.
+
+Sign the exact run's manifest and provenance with the approved offline key
+for the intended release tag. Give the signed metadata to the publication
+workflow. It verifies the signature and the candidate's asset digests
+before uploading the release and making it public. Use the verified public
+manifest digest when staging the revision in Fleet. Host and workstation
+builds serve lab and native qualification. Repair the Actions path if a
+production build or publication is blocked.
