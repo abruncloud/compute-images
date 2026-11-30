@@ -72,6 +72,6 @@ for asset in "${assets[@]}"; do
 done
 [[ $(jq '.assets|length' <<< "$record") == "${#assets[@]}" ]]
 if [[ $draft == true ]]; then
-    gh release edit "$RELEASE_TAG" --repo "$repo" --draft=false --latest=false
+    gh api --method PATCH "repos/$repo/releases/$release_id" -F draft=false -f make_latest=false >/dev/null
 fi
 gh release view "$RELEASE_TAG" --repo "$repo" --json url,tagName,isDraft
