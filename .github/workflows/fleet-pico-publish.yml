@@ -1,0 +1,110 @@
+name: Publish signed Pico image
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful build run ID in compute-images-staging
+        required: true
+        type: string
+      build_attempt:
+        description: Successful staging build attempt number
+        required: true
+        type: string
+      release_tag:
+        description: New Compute Images release tag
+        required: true
+        type: string
+      manifest_b64:
+        description: Base64 of the signed manifest
+        required: true
+        type: string
+      manifest_signature_b64:
+        description: Base64 of the detached manifest signature
+        required: true
+        type: string
+      provenance_b64:
+        description: Base64 of the signed provenance
+        required: true
+        type: string
+      provenance_signature_b64:
+        description: Base64 of the detached provenance signature
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pico-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'abruncloud/compute-images' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      BUILD_RUN: ${{ inputs.build_run }}
+      BUILD_ATTEMPT: ${{ inputs.build_attempt }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      IMAGE_NAME: debian13-systemd-native-zsh-pico-template
+      STAGING_REPO: abruncloud/compute-images-staging
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download the successful staging build
+        env:
+          HANDOFF: ${{ secrets.PICO_STAGING_HANDOFF }}
+        run: |
+          set -euo pipefail
+          : "${HANDOFF:?Prepare temporary staging access before dispatching}"
+          [[ $BUILD_RUN =~ ^[1-9][0-9]*$ && $BUILD_ATTEMPT =~ ^[1-9][0-9]*$ ]]
+          [[ $RELEASE_TAG =~ ^fleet-debian13-amd64-[0-9]{4}-[0-9]{2}-[0-9]{2}-pico-template(-r[1-9][0-9]*)?$ ]]
+          jq -e --arg run "$BUILD_RUN" --arg attempt "$BUILD_ATTEMPT" --arg tag "$RELEASE_TAG" '
+            .build_run == $run and .build_attempt == $attempt and .release_tag == $tag and
+            (.stage_sha | test("^[0-9a-f]{40}$")) and
+            ([.assets[].name] | sort) == ["Image", "RELEASE-SHA256SUMS", "SHA256SUMS", "build-inputs.tsv",
+              "filesystem-evidence.txt", "kernel-builtin-metadata.tar.gz", "packages.tsv", "root.ext4.gz"] and
+            all(.assets[]; .state == "uploaded" and .size > 0 and .size <= 5368709120 and
+              (.url | startswith("https://release-assets.githubusercontent.com/")))
+          ' <<< "$HANDOFF" >/dev/null
+          mkdir "$RUNNER_TEMP/pico-build"
+          while IFS=$'\t' read -r filename url; do
+            printf '::add-mask::%s\n' "$url"
+            curl --proto '=https' --fail --silent --retry 2 --max-time 600 \
+              --output "$RUNNER_TEMP/pico-build/$filename" "$url"
+          done < <(jq -r '.assets[] | [.name, .url] | @tsv' <<< "$HANDOFF")
+          jq 'del(.assets[].url)' <<< "$HANDOFF" > "$RUNNER_TEMP/pico-stage.json"
+          printf 'STAGE_SHA=%s\n' "$(jq -er .stage_sha "$RUNNER_TEMP/pico-stage.json")" >> "$GITHUB_ENV"
+
+      - name: Verify the offline signatures and exact image bytes
+        env:
+          MANIFEST_BASE64: ${{ inputs.manifest_b64 }}
+          MANIFEST_SIGNATURE_BASE64: ${{ inputs.manifest_signature_b64 }}
+          PROVENANCE_BASE64: ${{ inputs.provenance_b64 }}
+          PROVENANCE_SIGNATURE_BASE64: ${{ inputs.provenance_signature_b64 }}
+        run: |
+          set -euo pipefail
+          signed="$RUNNER_TEMP/pico-signed"
+          mkdir "$signed"
+          printf '%s' "$MANIFEST_BASE64" | base64 --decode > "$signed/$IMAGE_NAME.manifest"
+          printf '%s' "$MANIFEST_SIGNATURE_BASE64" | base64 --decode > "$signed/$IMAGE_NAME.manifest.sig"
+          printf '%s' "$PROVENANCE_BASE64" | base64 --decode > "$signed/$IMAGE_NAME.provenance.json"
+          printf '%s' "$PROVENANCE_SIGNATURE_BASE64" | base64 --decode > "$signed/$IMAGE_NAME.provenance.json.sig"
+          identity=$(python3 fleet/verify-pico-publication.py "$RUNNER_TEMP/pico-build" "$signed" \
+            "$RUNNER_TEMP/pico-stage.json" fleet/pico-release-public.pem "$RELEASE_TAG")
+          read -r source_sha recipe_sha <<< "$identity"
+          git merge-base --is-ancestor "$recipe_sha" "$GITHUB_SHA"
+          notes="Staging build $STAGING_REPO/$BUILD_RUN/$BUILD_ATTEMPT at $STAGE_SHA. Abrun source $source_sha. Recipe $recipe_sha."
+          jq -e --arg notes "$notes" '.body == $notes' "$RUNNER_TEMP/pico-stage.json" >/dev/null
+          printf 'PICO_RECIPE_SHA=%s\n' "$recipe_sha" >> "$GITHUB_ENV"
+
+      - name: Publish the verified build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash fleet/publish-pico-release.sh "$RUNNER_TEMP/pico-build" "$RUNNER_TEMP/pico-signed"
