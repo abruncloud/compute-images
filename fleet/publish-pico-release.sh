@@ -29,12 +29,15 @@ release() {
 # and resume only under the same run, signed manifest and recipe.
 record=$(release)
 if [[ $record == null ]]; then
-    gh release create "$RELEASE_TAG" --repo "$repo" --draft --target "$PICO_RECIPE_SHA" \
-        --title "Fleet AMD64 Debian 13 Pico" --notes "$notes"
-    record=$(release)
+    record=$(gh api --method POST "repos/$repo/releases" \
+        -f tag_name="$RELEASE_TAG" -f target_commitish="$PICO_RECIPE_SHA" \
+        -f name="Fleet AMD64 Debian 13 Pico" -f body="$notes" -F draft=true -f make_latest=false)
 fi
-jq -e --arg notes "$notes" --arg recipe "$PICO_RECIPE_SHA" \
-    '.body == $notes and .target_commitish == $recipe' <<< "$record" >/dev/null
+if ! jq -e --arg notes "$notes" --arg recipe "$PICO_RECIPE_SHA" \
+    " .body == \$notes and .target_commitish == \$recipe" <<< "$record" >/dev/null; then
+    echo "Existing release differs from the verified build or manifest" >&2
+    exit 1
+fi
 release_id=$(jq -er .id <<< "$record")
 draft=$(jq -er '.draft|tostring' <<< "$record")
 
