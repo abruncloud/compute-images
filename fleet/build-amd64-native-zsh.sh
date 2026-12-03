@@ -81,17 +81,16 @@ preserved=(
 ) > "$work/preserved"
 
 # Install with Debian archive authentication and suppress package service startup inside the build.
-sources=/etc/apt/sources.list.d/abrun-zsh-build.list
-test ! -e "$root$sources"
+sources=/etc/apt/sources.list
 test ! -e "$root/usr/sbin/policy-rc.d"
 printf '#!/bin/sh\nexit 101\n' > "$root/usr/sbin/policy-rc.d"
 chmod 0755 "$root/usr/sbin/policy-rc.d"
 rm -f -- "$root/etc/resolv.conf"
 install -m 0644 /etc/resolv.conf "$root/etc/resolv.conf"
 cat > "$root$sources" <<'APT'
-deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main
-deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-updates main
-deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://mirror.arvancloud.ir/debian trixie main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://mirror.arvancloud.ir/debian trixie-updates main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://mirror.arvancloud.ir/debian-security trixie-security main
 APT
 apt=(chroot "$root" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get
     -o Dir::Etc::sourcelist="$sources" -o Dir::Etc::sourceparts=-
@@ -101,7 +100,8 @@ apt=(chroot "$root" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get
 "${apt[@]}" --yes --no-install-recommends install zsh
 "${apt[@]}" clean
 find "$root/var/lib/apt/lists" -type f -delete
-rm -- "$root$sources" "$root/usr/sbin/policy-rc.d"
+cp -- "$root$sources" "$work/debian.list"
+rm -- "$root/usr/sbin/policy-rc.d"
 : > "$root/etc/resolv.conf"
 
 chroot "$root" usermod --shell /usr/bin/zsh abrun
@@ -252,7 +252,8 @@ debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
     awk -F : -v user="$guest_user" -v shell="$guest_shell" '$1 == user && $7 == shell { found=1 } END { exit !found }'
 for guest_file in \
     "zshrc:/home/abrun/.zshrc" "locale.conf:/etc/locale.conf" "locale.conf:/etc/default/locale" \
-    "sshd-defaults:/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf" "motd:/etc/motd"; do
+    "sshd-defaults:/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf" "motd:/etc/motd" \
+    "debian.list:/etc/apt/sources.list"; do
     debugfs -R "cat ${guest_file#*:}" "$disk" 2>/dev/null | cmp - "$work/${guest_file%%:*}"
 done
 machine_id=$(debugfs -R 'stat /etc/machine-id' "$disk" 2>/dev/null)
@@ -282,6 +283,7 @@ gzip -t -- "$stage/root.ext4.gz"
 {
     printf 'systemd init and static protocol-2 guest verified\n'
     printf 'Debian zsh %s, shell %s, ANSI prompt, UTF-8 login probe, abr.run MOTD\n' "$zsh_version" "$guest_shell"
+    printf 'Debian stable, updates and security use the signed ArvanCloud mirrors\n'
     printf 'Preserved SSH/PAM and startup checksums:\n'
     cat "$work/preserved"
     printf 'Early guest-agent startup, after root remount and online ext4 growth, verified in ext4\n'
