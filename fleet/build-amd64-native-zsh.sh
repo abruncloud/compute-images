@@ -183,28 +183,41 @@ chmod 0644 "$root/etc/abrun/static-network"
 printf 'v1\n' > "$work/pico-template"
 install -o root -g root -m 0444 "$work/pico-template" "$root/etc/abrun/pico-template"
 install -d -m 0755 "$units/abrun-guest.service.d"
-# The host extends each private ZFS clone to the assigned plan size. Grow ext4
-# after the root remount, before the guest agent can report readiness.
-cat > "$work/online-root-growth.conf" <<'UNIT'
+# The guest can answer Fleet as soon as its writable root is mounted.
+cat > "$work/early-start.conf" <<'UNIT'
 [Unit]
 DefaultDependencies=no
-After=systemd-remount-fs.service local-fs.target
-Before=basic.target shutdown.target
+After=systemd-remount-fs.service
+Before=local-fs.target basic.target shutdown.target
 Conflicts=shutdown.target
-
-[Service]
-ExecStartPre=/usr/sbin/resize2fs /dev/vda
 UNIT
-install -m 0644 "$work/online-root-growth.conf" "$units/abrun-guest.service.d/online-root-growth.conf"
-cat > "$units/abrun-guest.service.d/static-network.conf" <<'UNIT'
-[Unit]
-After=local-fs.target
-
+install -m 0644 "$work/early-start.conf" "$units/abrun-guest.service.d/early-start.conf"
+cat > "$work/static-network.conf" <<'UNIT'
 [Service]
 ExecStartPre=/usr/sbin/ip link set dev lo up
 ExecStartPre=/bin/sh -c 'echo 0 2147483647 > /proc/sys/net/ipv4/ping_group_range'
 UNIT
-chmod 0644 "$units/abrun-guest.service.d/static-network.conf"
+install -m 0644 "$work/static-network.conf" "$units/abrun-guest.service.d/static-network.conf"
+
+# Grow the thin clone during boot and finish before OpenSSH accepts logins.
+cat > "$work/abrun-grow-root.service" <<'UNIT'
+[Unit]
+Description=Grow the Abrun root filesystem
+Before=docker.service containerd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/resize2fs /dev/vda
+RemainAfterExit=yes
+UNIT
+install -m 0644 "$work/abrun-grow-root.service" "$units/abrun-grow-root.service"
+ln -s /etc/systemd/system/abrun-grow-root.service "$units/multi-user.target.wants/abrun-grow-root.service"
+cat > "$work/ssh-root-growth.conf" <<'UNIT'
+[Unit]
+Requires=abrun-grow-root.service
+After=abrun-grow-root.service
+UNIT
+install -Dm0644 "$work/ssh-root-growth.conf" "$units/ssh.service.d/abrun-root-growth.conf"
 
 test "$(readlink "$root/usr/sbin/init")" = ../lib/systemd/systemd
 for executable in /usr/bin/mount /usr/bin/ssh-keygen /usr/sbin/ip /usr/sbin/resize2fs /sbin/init; do
@@ -220,7 +233,7 @@ test "$(stat -c '%u:%g:%a' "$units/abrun-guest.service.d/static-network.conf")" 
 test "$(readlink "$root/etc/tmpfiles.d/systemd-resolve.conf")" = /dev/null
 for unit in "${masks[@]}"; do test "$(readlink "$units/$unit")" = /dev/null; done
 for path in "${remove_units[@]:2}"; do test ! -e "$units/$path" && test ! -L "$units/$path"; done
-for unit in abrun-guest.service abrun-ssh.path; do
+for unit in abrun-guest.service abrun-ssh.path abrun-grow-root.service; do
     test "$(readlink "$units/multi-user.target.wants/$unit")" = "/etc/systemd/system/$unit"
 done
 (
@@ -245,15 +258,17 @@ ln -s /etc/machine-id "$root/var/lib/dbus/machine-id"
 umount "$root"
 e2fsck -fn "$disk"
 test "$(stat -c %s "$disk")" = 5368709120
-debugfs -R 'cat /etc/systemd/system/abrun-guest.service.d/online-root-growth.conf' "$disk" 2>/dev/null |
-    cmp "$work/online-root-growth.conf" -
 test "$(dumpe2fs -h "$disk" 2>/dev/null | awk '/^Block count:/ { print $3 }')" = 1310720
 debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
     awk -F : -v user="$guest_user" -v shell="$guest_shell" '$1 == user && $7 == shell { found=1 } END { exit !found }'
 for guest_file in \
     "zshrc:/home/abrun/.zshrc" "locale.conf:/etc/locale.conf" "locale.conf:/etc/default/locale" \
     "sshd-defaults:/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf" "motd:/etc/motd" \
-    "debian.list:/etc/apt/sources.list"; do
+    "debian.list:/etc/apt/sources.list" \
+    "early-start.conf:/etc/systemd/system/abrun-guest.service.d/early-start.conf" \
+    "static-network.conf:/etc/systemd/system/abrun-guest.service.d/static-network.conf" \
+    "abrun-grow-root.service:/etc/systemd/system/abrun-grow-root.service" \
+    "ssh-root-growth.conf:/etc/systemd/system/ssh.service.d/abrun-root-growth.conf"; do
     debugfs -R "cat ${guest_file#*:}" "$disk" 2>/dev/null | cmp - "$work/${guest_file%%:*}"
 done
 machine_id=$(debugfs -R 'stat /etc/machine-id' "$disk" 2>/dev/null)
@@ -286,7 +301,7 @@ gzip -t -- "$stage/root.ext4.gz"
     printf 'Debian stable, updates and security use the signed ArvanCloud mirrors\n'
     printf 'Preserved SSH/PAM and startup checksums:\n'
     cat "$work/preserved"
-    printf 'Early guest-agent startup, after root remount and online ext4 growth, verified in ext4\n'
+    printf 'Early guest-agent startup and SSH gated on online ext4 growth verified in ext4\n'
     printf 'Empty provisioning directory verified\n'
     printf 'Empty machine ID, D-Bus symlink and Pico template opt-in verified in ext4\n'
 } > "$stage/filesystem-evidence.txt"
