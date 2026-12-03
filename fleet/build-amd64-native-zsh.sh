@@ -111,12 +111,48 @@ test "$guest_home" = /home/abrun
 test "$guest_shell" = /usr/bin/zsh
 test -x "$root/usr/bin/zsh"
 test -d "$root$guest_home"
-install -o "$guest_uid" -g "$guest_gid" -m 0600 /dev/null "$root$guest_home/.zshrc"
-test "$(stat -c '%u:%g:%a:%s' "$root$guest_home/.zshrc")" = "$guest_uid:$guest_gid:600:0"
+cat > "$work/zshrc" <<'ZSH'
+# Defaults for the interactive Abrun shell.
+if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
+    PROMPT='%F{cyan}%m%f %F{yellow}%2~%f %F{green}%#%f '
+    alias ls='ls --color=auto'
+    alias grep='grep --color=auto'
+else
+    PROMPT='%m %2~ %# '
+fi
+alias ll='ls -alF'
+ZSH
+install -o "$guest_uid" -g "$guest_gid" -m 0600 "$work/zshrc" "$root$guest_home/.zshrc"
+test "$(stat -c '%u:%g:%a' "$root$guest_home/.zshrc")" = "$guest_uid:$guest_gid:600"
+
+printf 'LANG=C.UTF-8\n' > "$work/locale.conf"
+install -m 0644 "$work/locale.conf" "$root/etc/locale.conf"
+install -m 0644 "$work/locale.conf" "$root/etc/default/locale"
+cat > "$work/sshd-defaults" <<'SSHD'
+# OpenSSH sets this for interactive logins and remote commands.
+SetEnv LANG=C.UTF-8 LC_CTYPE=C.UTF-8
+# Debian PAM displays /etc/motd once for an interactive login.
+PrintMotd no
+SSHD
+install -Dm0644 "$work/sshd-defaults" "$root/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf"
+grep -Eq '^[[:space:]]*session[[:space:]].*[[:space:]]pam_motd\.so([[:space:]]|$)' "$root/etc/pam.d/sshd"
+cat > "$work/motd" <<'MOTD'
+
+       _                          _
+  __ _| |__  _ __   _ __ _   _ _ __
+ / _` | '_ \| '__| | '__| | | | '_ \
+| (_| | |_) | |  _ | |  | |_| | | | |
+ \__,_|_.__/|_| (_)|_|   \__,_|_| |_|
+
+  Welcome to abr.run
+
+MOTD
+install -m 0644 "$work/motd" "$root/etc/motd"
 zsh_version=$(chroot "$root" dpkg-query -W -f='${Version}' zsh)
-timeout 15s chroot "$root" runuser -u abrun -- /usr/bin/env -u ZDOTDIR TERM=dumb /usr/bin/zsh -lic \
-    'print -r -- abrun-zsh-login-ok' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors"
-printf 'abrun-zsh-login-ok\n' | cmp - "$work/zsh-output"
+timeout 15s chroot "$root" runuser -u abrun -- /usr/bin/env -u ZDOTDIR -u LC_ALL LANG=C.UTF-8 TERM=dumb /usr/bin/zsh -lic \
+    'print -P -- "$PROMPT"; locale charmap' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors"
+test "$(tail -n1 "$work/zsh-output")" = UTF-8
+test "$(wc -l < "$work/zsh-output")" -eq 2
 test ! -s "$work/zsh-errors"
 
 remove_units=(
@@ -151,7 +187,10 @@ install -d -m 0755 "$units/abrun-guest.service.d"
 # after the root remount, before the guest agent can report readiness.
 cat > "$work/online-root-growth.conf" <<'UNIT'
 [Unit]
-After=systemd-remount-fs.service
+DefaultDependencies=no
+After=systemd-remount-fs.service local-fs.target
+Before=basic.target shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 ExecStartPre=/usr/sbin/resize2fs /dev/vda
@@ -211,7 +250,11 @@ debugfs -R 'cat /etc/systemd/system/abrun-guest.service.d/online-root-growth.con
 test "$(dumpe2fs -h "$disk" 2>/dev/null | awk '/^Block count:/ { print $3 }')" = 1310720
 debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
     awk -F : -v user="$guest_user" -v shell="$guest_shell" '$1 == user && $7 == shell { found=1 } END { exit !found }'
-debugfs -R 'stat /home/abrun/.zshrc' "$disk" 2>/dev/null | grep -E 'Size: 0$'
+for guest_file in \
+    "zshrc:/home/abrun/.zshrc" "locale.conf:/etc/locale.conf" "locale.conf:/etc/default/locale" \
+    "sshd-defaults:/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf" "motd:/etc/motd"; do
+    debugfs -R "cat ${guest_file#*:}" "$disk" 2>/dev/null | cmp - "$work/${guest_file%%:*}"
+done
 machine_id=$(debugfs -R 'stat /etc/machine-id' "$disk" 2>/dev/null)
 dbus_machine_id=$(debugfs -R 'stat /var/lib/dbus/machine-id' "$disk" 2>/dev/null)
 debugfs -R 'cat /etc/abrun/pico-template' "$disk" 2>/dev/null | cmp - "$work/pico-template"
@@ -238,10 +281,10 @@ gzip -t -- "$stage/root.ext4.gz"
 } > "$stage/build-inputs.tsv"
 {
     printf 'systemd init and static protocol-2 guest verified\n'
-    printf 'Debian zsh %s, shell %s, empty abrun-owned .zshrc, clean interactive login probe\n' "$zsh_version" "$guest_shell"
+    printf 'Debian zsh %s, shell %s, ANSI prompt, UTF-8 login probe, abr.run MOTD\n' "$zsh_version" "$guest_shell"
     printf 'Preserved SSH/PAM and startup checksums:\n'
     cat "$work/preserved"
-    printf 'Online ext4 growth before guest-agent readiness verified in ext4\n'
+    printf 'Early guest-agent startup, after root remount and online ext4 growth, verified in ext4\n'
     printf 'Empty provisioning directory verified\n'
     printf 'Empty machine ID, D-Bus symlink and Pico template opt-in verified in ext4\n'
 } > "$stage/filesystem-evidence.txt"
