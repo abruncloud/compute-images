@@ -147,6 +147,16 @@ chmod 0644 "$root/etc/abrun/static-network"
 printf 'v1\n' > "$work/pico-template"
 install -o root -g root -m 0444 "$work/pico-template" "$root/etc/abrun/pico-template"
 install -d -m 0755 "$units/abrun-guest.service.d"
+# The host extends each private ZFS clone to the assigned plan size. Grow ext4
+# after the root remount, before the guest agent can report readiness.
+cat > "$work/online-root-growth.conf" <<'UNIT'
+[Unit]
+After=systemd-remount-fs.service
+
+[Service]
+ExecStartPre=/usr/sbin/resize2fs /dev/vda
+UNIT
+install -m 0644 "$work/online-root-growth.conf" "$units/abrun-guest.service.d/online-root-growth.conf"
 cat > "$units/abrun-guest.service.d/static-network.conf" <<'UNIT'
 [Unit]
 After=local-fs.target
@@ -158,7 +168,7 @@ UNIT
 chmod 0644 "$units/abrun-guest.service.d/static-network.conf"
 
 test "$(readlink "$root/usr/sbin/init")" = ../lib/systemd/systemd
-for executable in /usr/bin/mount /usr/bin/ssh-keygen /usr/sbin/ip /sbin/init; do
+for executable in /usr/bin/mount /usr/bin/ssh-keygen /usr/sbin/ip /usr/sbin/resize2fs /sbin/init; do
     chroot "$root" /usr/bin/test -x "$executable"
 done
 verify "$agent_sha" "$root/usr/local/bin/abrun-guest"
@@ -196,6 +206,8 @@ ln -s /etc/machine-id "$root/var/lib/dbus/machine-id"
 umount "$root"
 e2fsck -fn "$disk"
 test "$(stat -c %s "$disk")" = 5368709120
+debugfs -R 'cat /etc/systemd/system/abrun-guest.service.d/online-root-growth.conf' "$disk" 2>/dev/null |
+    cmp "$work/online-root-growth.conf" -
 test "$(dumpe2fs -h "$disk" 2>/dev/null | awk '/^Block count:/ { print $3 }')" = 1310720
 debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
     awk -F : -v user="$guest_user" -v shell="$guest_shell" '$1 == user && $7 == shell { found=1 } END { exit !found }'
@@ -229,6 +241,7 @@ gzip -t -- "$stage/root.ext4.gz"
     printf 'Debian zsh %s, shell %s, empty abrun-owned .zshrc, clean interactive login probe\n' "$zsh_version" "$guest_shell"
     printf 'Preserved SSH/PAM and startup checksums:\n'
     cat "$work/preserved"
+    printf 'Online ext4 growth before guest-agent readiness verified in ext4\n'
     printf 'Empty provisioning directory verified\n'
     printf 'Empty machine ID, D-Bus symlink and Pico template opt-in verified in ext4\n'
 } > "$stage/filesystem-evidence.txt"
