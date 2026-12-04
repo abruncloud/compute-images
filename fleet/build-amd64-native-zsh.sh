@@ -203,7 +203,11 @@ install -m 0644 "$work/static-network.conf" "$units/abrun-guest.service.d/static
 cat > "$work/abrun-grow-root.service" <<'UNIT'
 [Unit]
 Description=Grow the Abrun root filesystem
-Before=docker.service containerd.service
+DefaultDependencies=no
+Requires=systemd-remount-fs.service
+After=systemd-remount-fs.service
+Before=docker.service containerd.service shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
