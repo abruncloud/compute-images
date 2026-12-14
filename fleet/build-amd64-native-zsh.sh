@@ -383,7 +383,8 @@ if [[ -f $root/etc/update-motd.d/10-uname ]]; then
     chmod a-x "$root/etc/update-motd.d/10-uname"
 fi
 zsh_version=$(chroot "$root" dpkg-query -W -f='${Version}' zsh)
-if ! timeout 15s unshare --pid --fork --kill-child -- chroot "$root" runuser -u abrun -- \
+if ! timeout 15s unshare --pid --fork --kill-child --mount --propagation private \
+    --mount-proc="$root/proc" -- chroot "$root" runuser -u abrun -- \
     /usr/bin/env -u ZDOTDIR -u ZSH -u LC_ALL LANG=C.UTF-8 TERM=dumb \
     XDG_CACHE_HOME="$guest_home/.abrun-zsh-probe" ZSH_COMPDUMP="$guest_home/.abrun-zsh-probe/zcompdump" /usr/bin/zsh -lic \
     '(( $+functions[compdef] )) || exit 1; print -P -- "$PROMPT"; locale charmap' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors" ||
