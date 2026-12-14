@@ -96,8 +96,12 @@ jobs:
           printf '%s' "$MANIFEST_SIGNATURE_BASE64" | base64 --decode > "$signed/$IMAGE_NAME.manifest.sig"
           printf '%s' "$PROVENANCE_BASE64" | base64 --decode > "$signed/$IMAGE_NAME.provenance.json"
           printf '%s' "$PROVENANCE_SIGNATURE_BASE64" | base64 --decode > "$signed/$IMAGE_NAME.provenance.json.sig"
+          signer=fleet/pico-release-public.pem
+          if [[ "$RELEASE_TAG" == "fleet-debian13-amd64-2026-12-14-pico-template" ]]; then
+            signer=fleet/pico-release-20261214-public.pem
+          fi
           identity=$(python3 fleet/verify-pico-publication.py "$RUNNER_TEMP/pico-build" "$signed" \
-            "$RUNNER_TEMP/pico-stage.json" fleet/pico-release-public.pem "$RELEASE_TAG")
+            "$RUNNER_TEMP/pico-stage.json" "$signer" "$RELEASE_TAG")
           read -r source_sha recipe_sha <<< "$identity"
           git merge-base --is-ancestor "$recipe_sha" "$GITHUB_SHA"
           notes="Staging build $STAGING_REPO/$BUILD_RUN/$BUILD_ATTEMPT at $STAGE_SHA. Abrun source $source_sha. Recipe $recipe_sha."

@@ -10,6 +10,9 @@ from pathlib import Path
 
 IMAGE_NAME = "debian13-systemd-native-zsh-pico-template"
 SIGNER_SHA = "3e42ca690f6b58aa059c8a02b0567a1982f6105ed299677865308ef3155d5d79"
+ROTATED_TAG = "fleet-debian13-amd64-2026-12-14-pico-template"
+ROTATED_BUILD = ("49369753704", "1")
+ROTATED_SIGNER_SHA = "2e5e803a7634234fb29be796ca4a6a4651cf28b60de253a3da0ad9f91a3b5be9"
 RAW_BYTES = 5 * 1024**3
 HASHED_ASSETS = (
     "root.ext4.gz", "Image", "kernel-builtin-metadata.tar.gz", "packages.tsv",
@@ -60,7 +63,12 @@ def verify(build, signed, record, public_key, tag):
     public_der = subprocess.check_output(
         ["openssl", "pkey", "-pubin", "-in", str(public_key), "-outform", "DER"]
     )
-    require(hashlib.sha256(public_der).hexdigest() == SIGNER_SHA, "Unexpected Pico signer")
+    signer_sha = SIGNER_SHA
+    if tag == ROTATED_TAG:
+        require((record["build_run"], record["build_attempt"]) == ROTATED_BUILD,
+                "Rotated Pico signer is scoped to the verified build")
+        signer_sha = ROTATED_SIGNER_SHA
+    require(hashlib.sha256(public_der).hexdigest() == signer_sha, "Unexpected Pico signer")
     manifest = signed / f"{IMAGE_NAME}.manifest"
     provenance = signed / f"{IMAGE_NAME}.provenance.json"
     for path in (manifest, provenance):
@@ -121,7 +129,7 @@ def verify(build, signed, record, public_key, tag):
         "revision": {"name": IMAGE_NAME, "manifestUrl": f"{base}/{manifest.name}",
                      "manifestSha256": file_hash(manifest), "architecture": "x86_64"},
         "manifest": {"architecture": "x86_64", "guestAgentProtocol": 2, "disk": disk, "kernel": kernel},
-        "signerSpkiSha256": SIGNER_SHA,
+        "signerSpkiSha256": signer_sha,
         "builderChecksumsSha256": verified["SHA256SUMS"]["sha256"],
         "pinnedKernelChecksumsSha256": hashlib.sha256(KERNEL_PINS).hexdigest(),
         "artifacts": {
