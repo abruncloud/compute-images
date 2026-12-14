@@ -60,6 +60,8 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
+trap 'printf "Image recipe failed at line %s\n" "$LINENO" >&2' ERR
+set -E
 
 gzip -dc "$base/root.ext4.gz" | dd of="$disk" bs=1M iflag=fullblock conv=sparse status=none
 test "$(stat -c %s "$disk")" = 4294967296
@@ -381,12 +383,14 @@ if [[ -f $root/etc/update-motd.d/10-uname ]]; then
     chmod a-x "$root/etc/update-motd.d/10-uname"
 fi
 zsh_version=$(chroot "$root" dpkg-query -W -f='${Version}' zsh)
-timeout 15s chroot "$root" runuser -u abrun -- /usr/bin/env -u ZDOTDIR -u ZSH -u LC_ALL LANG=C.UTF-8 TERM=dumb \
-    XDG_CACHE_HOME="$guest_home/.abrun-zsh-probe" /usr/bin/zsh -lic \
-    '(( $+functions[compdef] )) || exit 1; print -P -- "$PROMPT"; locale charmap' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors"
-test "$(tail -n1 "$work/zsh-output")" = UTF-8
-test "$(wc -l < "$work/zsh-output")" -eq 2
-test ! -s "$work/zsh-errors"
+if ! timeout 15s unshare --pid --fork --kill-child -- chroot "$root" runuser -u abrun -- \
+    /usr/bin/env -u ZDOTDIR -u ZSH -u LC_ALL LANG=C.UTF-8 TERM=dumb \
+    XDG_CACHE_HOME="$guest_home/.abrun-zsh-probe" ZSH_COMPDUMP="$guest_home/.abrun-zsh-probe/zcompdump" /usr/bin/zsh -lic \
+    '(( $+functions[compdef] )) || exit 1; print -P -- "$PROMPT"; locale charmap' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors" ||
+    [[ $(tail -n1 "$work/zsh-output") != UTF-8 || $(wc -l < "$work/zsh-output") -ne 2 || -s $work/zsh-errors ]]; then
+    cat "$work/zsh-output" "$work/zsh-errors" >&2
+    exit 1
+fi
 rm -rf -- "$root$guest_home/.abrun-zsh-probe"
 
 remove_units=(
