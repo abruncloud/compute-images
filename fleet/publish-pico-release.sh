@@ -33,10 +33,18 @@ if [[ $record == null ]]; then
         -f tag_name="$RELEASE_TAG" -f target_commitish="$PICO_RECIPE_SHA" \
         -f name="Fleet AMD64 Debian 13 Pico" -f body="$notes" -F draft=true -f make_latest=false)
 fi
-if ! jq -e --arg notes "$notes" --arg recipe "$PICO_RECIPE_SHA" \
-    " .body == \$notes and .target_commitish == \$recipe" <<< "$record" >/dev/null; then
+verify_tag() {
+    local commit
+    commit=$(gh api "repos/$repo/git/ref/tags/$RELEASE_TAG" --jq '.object | select(.type == "commit") | .sha')
+    [[ $commit == "$PICO_RECIPE_SHA" ]]
+}
+if ! jq -e --arg notes "$notes" '.body == $notes' <<< "$record" >/dev/null; then
     echo "Existing release differs from the verified build or manifest" >&2
     exit 1
+fi
+if ! jq -e --arg recipe "$PICO_RECIPE_SHA" '.target_commitish == $recipe' <<< "$record" >/dev/null; then
+    # GitHub records a branch in target_commitish for drafts based on an existing ref.
+    verify_tag
 fi
 release_id=$(jq -er .id <<< "$record")
 draft=$(jq -er '.draft|tostring' <<< "$record")
@@ -74,4 +82,5 @@ done
 if [[ $draft == true ]]; then
     gh api --method PATCH "repos/$repo/releases/$release_id" -F draft=false -f make_latest=false >/dev/null
 fi
+verify_tag
 gh release view "$RELEASE_TAG" --repo "$repo" --json url,tagName,isDraft
