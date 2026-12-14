@@ -14,7 +14,7 @@ assets=(
     "$build/SHA256SUMS" "$build/RELEASE-SHA256SUMS"
     "$signed/$IMAGE_NAME.manifest" "$signed/$IMAGE_NAME.manifest.sig"
     "$signed/$IMAGE_NAME.provenance.json" "$signed/$IMAGE_NAME.provenance.json.sig"
-    "fleet/pico-release-public.pem"
+    "$signed/pico-release-public.pem"
 )
 manifest_sha=$(sha256sum "$signed/$IMAGE_NAME.manifest" | cut -d ' ' -f 1)
 notes="Verified Pico image from staging run $BUILD_RUN attempt $BUILD_ATTEMPT. Manifest SHA-256 $manifest_sha."
