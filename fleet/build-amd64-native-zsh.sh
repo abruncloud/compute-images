@@ -133,21 +133,196 @@ cat > "$work/sshd-defaults" <<'SSHD'
 SetEnv LANG=C.UTF-8 LC_CTYPE=C.UTF-8
 # Debian PAM displays /etc/motd once for an interactive login.
 PrintMotd no
+PrintLastLog no
 SSHD
 install -Dm0644 "$work/sshd-defaults" "$root/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf"
 grep -Eq '^[[:space:]]*session[[:space:]].*[[:space:]]pam_motd\.so([[:space:]]|$)' "$root/etc/pam.d/sshd"
-cat > "$work/motd" <<'MOTD'
+cat > "$work/abrun-welcome" <<'ABRUN_WELCOME'
+#!/bin/sh
 
+# Invoked only from an interactive SSH login profile. Every optional probe runs
+# independently under the same short deadline so it cannot delay the prompt.
+
+cpu_usage() {
+    [ -r /proc/stat ] || return
+    {
+        head -n 1 /proc/stat
+        sleep 0.1
+        head -n 1 /proc/stat
+    } | awk '
+        $1 == "cpu" {
+            total = $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9
+            idle = $5 + $6
+            if (NR == 2 && total > previous_total)
+                printf "%.0f%%", 100 * (1 - (idle - previous_idle) / (total - previous_total))
+            previous_total = total
+            previous_idle = idle
+        }
+    '
+}
+
+memory_usage() {
+    [ -r /proc/meminfo ] || return
+    awk '
+        $1 == "MemTotal:" { total = $2 }
+        $1 == "MemAvailable:" { available = $2; found = 1 }
+        END { if (total && found) printf "%.0f%%", 100 * (total - available) / total }
+    ' /proc/meminfo
+}
+
+container_count() {
+    if ! command -v docker >/dev/null 2>&1; then
+        printf 'Not installed'
+    elif containers=$(docker ps --quiet 2>/dev/null); then
+        if [ -n "$containers" ]; then
+            printf '%s\n' "$containers" | awk 'END { print NR }'
+        else
+            printf 0
+        fi
+    fi
+}
+
+valid_origin() {
+    case "$1" in
+        ''|*[!0-9a-fA-F.:]*) return 1 ;;
+    esac
+    [ "${#1}" -le 45 ]
+}
+
+ssh_origin() (
+    read -r remote remote_port local_ip local_port extra <<EOF
+${SSH_CONNECTION:-}
+EOF
+    [ "$local_port" = 22 ] && [ -z "$extra" ] || exit
+    key=${remote}_${remote_port}_${local_ip}_${local_port}
+    case "$key" in *[!0-9._]*) exit ;; esac
+    file=/run/abrun-ssh-origins/$key
+    [ -f "$file" ] && [ -r "$file" ] || exit
+    read -r pid origin extra < "$file" || exit
+    case "$pid" in ''|*[!0-9]*) exit ;; esac
+    [ -z "$extra" ] && valid_origin "$origin" || exit
+    read -r process < "/proc/$pid/comm" && [ "$process" = abrun-guest ] || exit
+    printf '%s' "$origin"
+)
+
+previous_ssh_login() (
+    umask 077
+    state=${XDG_STATE_HOME:-"$HOME/.local/state"}/abrun
+    mkdir -p -- "$state" && [ ! -L "$state" ] || exit
+    exec 9>>"$state/ssh-login.lock"
+    flock -w 0.1 9 || exit
+
+    now=$(date +%s) || exit
+    record=$state/ssh-login
+    previous=
+    previous_origin=
+    if [ -f "$record" ] && [ ! -L "$record" ]; then
+        read -r previous previous_origin < "$record"
+    fi
+    origin=$(ssh_origin)
+    pending=$(mktemp "$state/.ssh-login.XXXXXXXX") || exit
+    trap 'rm -f -- "$pending"' EXIT
+    printf '%s %s\n' "$now" "$origin" > "$pending" && mv -fT -- "$pending" "$record" || exit
+    case "$previous" in
+        ''|0*|*[!0-9]*) printf 'First tracked login'; exit ;;
+    esac
+    [ "${#previous}" -le "${#now}" ] && [ "$previous" -le "$now" ] || exit
+    elapsed=$((now - previous))
+    if [ "$elapsed" -lt 60 ]; then
+        printf 'Just now'
+    else
+        if [ "$elapsed" -lt 3600 ]; then
+            value=$((elapsed / 60)) unit=minute
+        elif [ "$elapsed" -lt 86400 ]; then
+            value=$((elapsed / 3600)) unit=hour
+        else
+            value=$((elapsed / 86400)) unit=day
+        fi
+        [ "$value" -eq 1 ] || unit=${unit}s
+        printf '%s %s ago' "$value" "$unit"
+    fi
+    if valid_origin "$previous_origin"; then
+        printf '\n%s' "$previous_origin"
+    fi
+)
+
+
+if [ "${1:-}" = --metric ]; then
+    case "${2:-}" in
+        cpu) cpu_usage ;;
+        memory) memory_usage ;;
+        disk) LC_ALL=C df -P / | awk 'NR == 2 { print $5 }' ;;
+        containers) container_count ;;
+        login) previous_ssh_login ;;
+        *) exit 1 ;;
+    esac
+    exit
+fi
+
+printf '\n'
+color=
+if [ "${TERM:-dumb}" != dumb ] && [ -z "${NO_COLOR+x}" ]; then
+    color=1
+    printf '\033[90m'
+fi
+cat <<'LOGO'
        _                          _
   __ _| |__  _ __   _ __ _   _ _ __
  / _` | '_ \| '__| | '__| | | | '_ \
 | (_| | |_) | |  _ | |  | |_| | | | |
  \__,_|_.__/|_| (_)|_|   \__,_|_| |_|
+LOGO
+[ -z "$color" ] || printf '\033[0m'
 
-  Welcome to abr.run
+values=
+if values=$(mktemp -d "${TMPDIR:-/tmp}/abrun-welcome.XXXXXXXX" 2>/dev/null); then
+    trap 'for field in cpu memory disk containers login; do rm -f -- "$values/$field"; done; rmdir -- "$values"' EXIT
+    for field in cpu memory disk containers login; do
+        (
+            result=$(timeout -k 0.05s 0.25s /bin/sh "$0" --metric "$field" 2>/dev/null) || result=
+            printf '%s\n' "$result"
+        ) > "$values/$field" &
+    done
+    wait
+fi
 
-MOTD
+row() {
+    value=
+    if [ -n "$values" ]; then
+        IFS= read -r value < "$values/$2"
+    fi
+    printf '%-21s %18s\n' "$1" "${value:-—}"
+}
+
+printf '\n%s\n' '----------------------------------------'
+row CPU cpu
+row Memory memory
+row Disk disk
+row 'Running containers' containers
+row 'Previous SSH login' login
+if [ -n "$values" ] && {
+    IFS= read -r login_age && IFS= read -r login_origin
+} < "$values/login" && valid_origin "$login_origin"; then
+    printf '%-21s %18s\n' 'Previous login IP' "$login_origin"
+fi
+printf '%s\n\n' '----------------------------------------'
+ABRUN_WELCOME
+cat > "$work/welcome-profile" <<'ABRUN_WELCOME_PROFILE'
+# The built-in greeting runs once for interactive SSH logins.
+case $- in *i*) ;; *) return 0 ;; esac
+[ -t 1 ] && [ -n "${SSH_TTY:-}" ] && [ ! -e "$HOME/.hushlogin" ] &&
+    [ -z "${ABRUN_WELCOME_SHOWN:-}" ] || return 0
+export ABRUN_WELCOME_SHOWN=1
+/usr/local/libexec/abrun-welcome || :
+ABRUN_WELCOME_PROFILE
+install -Dm0755 "$work/abrun-welcome" "$root/usr/local/libexec/abrun-welcome"
+install -Dm0644 "$work/welcome-profile" "$root/etc/profile.d/90-abrun-welcome.sh"
+printf '\n. /etc/profile.d/90-abrun-welcome.sh\n' >> "$root/etc/zsh/zprofile"
+: > "$work/motd"
 install -m 0644 "$work/motd" "$root/etc/motd"
+if [[ -f $root/etc/update-motd.d/10-uname ]]; then
+    chmod a-x "$root/etc/update-motd.d/10-uname"
+fi
 zsh_version=$(chroot "$root" dpkg-query -W -f='${Version}' zsh)
 timeout 15s chroot "$root" runuser -u abrun -- /usr/bin/env -u ZDOTDIR -u LC_ALL LANG=C.UTF-8 TERM=dumb /usr/bin/zsh -lic \
     'print -P -- "$PROMPT"; locale charmap' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors"
@@ -268,6 +443,7 @@ debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
 for guest_file in \
     "zshrc:/home/abrun/.zshrc" "locale.conf:/etc/locale.conf" "locale.conf:/etc/default/locale" \
     "sshd-defaults:/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf" "motd:/etc/motd" \
+    "welcome-profile:/etc/profile.d/90-abrun-welcome.sh" "abrun-welcome:/usr/local/libexec/abrun-welcome" \
     "debian.list:/etc/apt/sources.list" \
     "early-start.conf:/etc/systemd/system/abrun-guest.service.d/early-start.conf" \
     "static-network.conf:/etc/systemd/system/abrun-guest.service.d/static-network.conf" \
@@ -301,7 +477,7 @@ gzip -t -- "$stage/root.ext4.gz"
 } > "$stage/build-inputs.tsv"
 {
     printf 'systemd init and static protocol-2 guest verified\n'
-    printf 'Debian zsh %s, shell %s, ANSI prompt, UTF-8 login probe, abr.run MOTD\n' "$zsh_version" "$guest_shell"
+    printf 'Debian zsh %s, shell %s, ANSI prompt, UTF-8 login probe, abr.run interactive welcome\n' "$zsh_version" "$guest_shell"
     printf 'Debian stable, updates and security use the signed ArvanCloud mirrors\n'
     printf 'Preserved SSH/PAM and startup checksums:\n'
     cat "$work/preserved"
