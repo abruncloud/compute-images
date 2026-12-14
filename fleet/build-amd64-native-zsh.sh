@@ -97,7 +97,7 @@ apt=(chroot "$root" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get
     -o Acquire::AllowInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false
     -o Acquire::Languages=none -o Acquire::Retries=2 -o DPkg::Use-Pty=0)
 "${apt[@]}" -o APT::Update::Error-Mode=any update
-"${apt[@]}" --yes --no-install-recommends install zsh
+"${apt[@]}" --yes --no-install-recommends install nano vim zsh
 "${apt[@]}" clean
 find "$root/var/lib/apt/lists" -type f -delete
 cp -- "$root$sources" "$work/debian.list"
@@ -111,8 +111,48 @@ test "$guest_home" = /home/abrun
 test "$guest_shell" = /usr/bin/zsh
 test -x "$root/usr/bin/zsh"
 test -d "$root$guest_home"
-cat > "$work/zshrc" <<'ZSH'
-# Defaults for the interactive Abrun shell.
+oh_my_zsh_commit=8ba0ed4edeee39d4a00796279362a131056ad809
+oh_my_zsh_sha256=d5df8ccd798a2acbf5e3c10fb188d813af0d47da123457f8c2ff2ad59cc7fecc
+oh_my_zsh_repo=$work/oh-my-zsh.git
+oh_my_zsh_archive=$work/oh-my-zsh.tar
+oh_my_zsh_dir=$root/usr/local/share/oh-my-zsh
+git init --quiet --bare --template= "$oh_my_zsh_repo"
+git --git-dir="$oh_my_zsh_repo" -c fetch.fsckObjects=true \
+    -c protocol.allow=never -c protocol.https.allow=always fetch --quiet --no-tags --depth=1 \
+    https://github.com/ohmyzsh/ohmyzsh.git "$oh_my_zsh_commit"
+test "$(git --git-dir="$oh_my_zsh_repo" rev-parse FETCH_HEAD)" = "$oh_my_zsh_commit"
+git --git-dir="$oh_my_zsh_repo" -c tar.umask=0022 archive --format=tar --prefix=oh-my-zsh/ \
+    --output="$oh_my_zsh_archive" "$oh_my_zsh_commit"
+printf '%s  %s\n' "$oh_my_zsh_sha256" "$oh_my_zsh_archive" | sha256sum --check --strict
+install -d -m 0755 "$oh_my_zsh_dir"
+tar --extract --file "$oh_my_zsh_archive" --directory "$oh_my_zsh_dir" \
+    --strip-components=1 --no-same-owner --no-same-permissions
+test -r "$oh_my_zsh_dir/oh-my-zsh.sh"
+
+cat > "$work/abrun-zsh.sh" <<'ABRUN_ZSH'
+# Managed interactive defaults for Abrun machines.
+[[ -o interactive ]] || return 0
+
+if [[ -z ${ZSH:-} && -r /usr/local/share/oh-my-zsh/oh-my-zsh.sh ]]; then
+    ZSH=/usr/local/share/oh-my-zsh
+    ZSH_THEME=
+    plugins=(git docker)
+    zstyle ':omz:update' mode disabled
+    source "$ZSH/oh-my-zsh.sh"
+fi
+
+if (( $+commands[abrun] && $+functions[compdef] )) && [[ -z ${_comps[abrun]-} ]]; then
+    _abrun_load_completion() {
+        local completion_script
+        completion_script=$(command abrun completion zsh 2>/dev/null) || return 1
+        eval "$completion_script" || return 1
+        local handler=${_comps[abrun]-}
+        [[ -n $handler && $handler != _abrun_load_completion ]] || return 1
+        "$handler" "$@"
+    }
+    compdef _abrun_load_completion abrun abr
+fi
+
 if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
     PROMPT='%F{cyan}%m%f %F{yellow}%2~%f %F{green}%#%f '
     alias ls='ls --color=auto'
@@ -121,9 +161,26 @@ else
     PROMPT='%m %2~ %# '
 fi
 alias ll='ls -alF'
-ZSH
+ABRUN_ZSH
+install -Dm0644 "$work/abrun-zsh.sh" "$root/usr/local/libexec/abrun-zsh.sh"
+printf '. /usr/local/libexec/abrun-zsh.sh\n' > "$work/zshrc"
 install -o "$guest_uid" -g "$guest_gid" -m 0600 "$work/zshrc" "$root$guest_home/.zshrc"
+install -m 0644 "$work/zshrc" "$root/etc/skel/.zshrc"
 test "$(stat -c '%u:%g:%a' "$root$guest_home/.zshrc")" = "$guest_uid:$guest_gid:600"
+
+install -d -m 0755 "$root/etc/docker"
+docker_config=$root/etc/docker/daemon.json
+if [[ -f $docker_config ]]; then
+    jq -e --arg mirror https://docker.arvancloud.ir '
+        if type != "object" then error("Expected a Docker daemon config object") else . end
+        | (."registry-mirrors" // []) as $existing
+        | if ($existing | type) != "array" then error("Expected an array of Docker registry mirrors") else . end
+        | ."registry-mirrors" = ([$mirror] + ($existing | map(select(. != $mirror))))
+    ' "$docker_config" > "$work/daemon.json"
+else
+    printf '{\n  "registry-mirrors": ["https://docker.arvancloud.ir"]\n}\n' > "$work/daemon.json"
+fi
+install -m 0644 "$work/daemon.json" "$docker_config"
 
 printf 'LANG=C.UTF-8\n' > "$work/locale.conf"
 install -m 0644 "$work/locale.conf" "$root/etc/locale.conf"
@@ -324,11 +381,13 @@ if [[ -f $root/etc/update-motd.d/10-uname ]]; then
     chmod a-x "$root/etc/update-motd.d/10-uname"
 fi
 zsh_version=$(chroot "$root" dpkg-query -W -f='${Version}' zsh)
-timeout 15s chroot "$root" runuser -u abrun -- /usr/bin/env -u ZDOTDIR -u LC_ALL LANG=C.UTF-8 TERM=dumb /usr/bin/zsh -lic \
-    'print -P -- "$PROMPT"; locale charmap' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors"
+timeout 15s chroot "$root" runuser -u abrun -- /usr/bin/env -u ZDOTDIR -u ZSH -u LC_ALL LANG=C.UTF-8 TERM=dumb \
+    XDG_CACHE_HOME="$guest_home/.abrun-zsh-probe" /usr/bin/zsh -lic \
+    '(( $+functions[compdef] )) || exit 1; print -P -- "$PROMPT"; locale charmap' </dev/null > "$work/zsh-output" 2> "$work/zsh-errors"
 test "$(tail -n1 "$work/zsh-output")" = UTF-8
 test "$(wc -l < "$work/zsh-output")" -eq 2
 test ! -s "$work/zsh-errors"
+rm -rf -- "$root$guest_home/.abrun-zsh-probe"
 
 remove_units=(
     dbus-org.freedesktop.network1.service
@@ -426,6 +485,9 @@ test -z "$(find "$root/var/lib/abrun/provision" -mindepth 1 -print -quit)"
 chroot "$root" dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' |
     awk -F '\t' '$3 == "install ok installed" { print $1 "\t" $2 }' | sort > "$stage/packages.tsv"
 printf 'zsh\t%s\n' "$zsh_version" | grep -Fxf - "$stage/packages.tsv"
+for package in nano vim; do
+    grep -q "^$package"$'\t' "$stage/packages.tsv"
+done
 keyring_sha=$(sha256sum "$root/usr/share/keyrings/debian-archive-keyring.gpg" | cut -d ' ' -f 1)
 keyring_version=$(chroot "$root" dpkg-query -W -f='${Version}' debian-archive-keyring)
 
@@ -441,6 +503,8 @@ test "$(dumpe2fs -h "$disk" 2>/dev/null | awk '/^Block count:/ { print $3 }')" =
 debugfs -R 'cat /etc/passwd' "$disk" 2>/dev/null |
     awk -F : -v user="$guest_user" -v shell="$guest_shell" '$1 == user && $7 == shell { found=1 } END { exit !found }'
 for guest_file in \
+    "abrun-zsh.sh:/usr/local/libexec/abrun-zsh.sh" "zshrc:/etc/skel/.zshrc" \
+    "daemon.json:/etc/docker/daemon.json" \
     "zshrc:/home/abrun/.zshrc" "locale.conf:/etc/locale.conf" "locale.conf:/etc/default/locale" \
     "sshd-defaults:/etc/ssh/sshd_config.d/01-abrun-guest-defaults.conf" "motd:/etc/motd" \
     "welcome-profile:/etc/profile.d/90-abrun-welcome.sh" "abrun-welcome:/usr/local/libexec/abrun-welcome" \
@@ -473,11 +537,13 @@ gzip -t -- "$stage/root.ext4.gz"
     printf 'base_manifest_sha256\t%s\nbase_disk_sha256\t%s\n' "$base_manifest_sha" "$base_disk_sha"
     printf 'base_disk_gzip_sha256\t%s\nbase_signer_spki_sha256\t%s\n' "$base_gzip_sha" "$base_signer_sha"
     printf 'debian_archive_keyring\t%s\ndebian_archive_keyring_sha256\t%s\n' "$keyring_version" "$keyring_sha"
+    printf 'oh_my_zsh_commit\t%s\noh_my_zsh_sha256\t%s\n' "$oh_my_zsh_commit" "$oh_my_zsh_sha256"
     printf 'e2fsprogs\t%s\nzsh\t%s\n' "$(dpkg-query -W -f='${Version}' e2fsprogs)" "$zsh_version"
 } > "$stage/build-inputs.tsv"
 {
     printf 'systemd init and static protocol-2 guest verified\n'
     printf 'Debian zsh %s, shell %s, ANSI prompt, UTF-8 login probe, abr.run interactive welcome\n' "$zsh_version" "$guest_shell"
+    printf 'Nano, Vim, Oh My Zsh completion, and the ArvanCloud Docker mirror verified\n'
     printf 'Debian stable, updates and security use the signed ArvanCloud mirrors\n'
     printf 'Preserved SSH/PAM and startup checksums:\n'
     cat "$work/preserved"
